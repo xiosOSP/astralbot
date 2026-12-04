@@ -1,0 +1,15 @@
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-wal
+*.sqlite-shm
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.log
+*_backup*
+backup/
