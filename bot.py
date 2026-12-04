@@ -444,7 +444,8 @@ async def settings_menu(call: CallbackQuery):
 async def toggle_protect(call: CallbackQuery):
     new = "0" if setting("protect_content","1")=="1" else "1"
     set_setting("protect_content", new)
-    await call.message.answer(f"\u0417\u0430\u0449\u0438\u0442\u0430 \u043a\u043e\u043d\u0442\u0435\u043d\u0442\u0430: {'\u0432\u043a\u043b\u044e\u0447\u0435\u043d\u0430' if new=='1' else '\u0432\u044b\u043a\u043b\u044e\u0447\u0435\u043d\u0430'}.", reply_markup=main_kb())
+    status_text = "включена" if new == "1" else "выключена"
+    await call.message.answer(f"Защита контента: {status_text}.", reply_markup=main_kb())
     await call.answer()
 
 async def queue_list(call: CallbackQuery):
@@ -452,8 +453,14 @@ async def queue_list(call: CallbackQuery):
     if not rows:
         await call.message.answer("\u041e\u0447\u0435\u0440\u0435\u0434\u044c \u043f\u043e\u043a\u0430 \u043f\u0443\u0441\u0442\u0430.", reply_markup=main_kb())
     else:
-        lines = [f"#{r['id']} {'\U0001f4f7' if r['kind']=='photo' else '\U0001f3a5'} {r['price']}\u2b50 \u2014 {r['status']} \u2014 {(r['caption'] or '\u0431\u0435\u0437 \u043f\u043e\u0434\u043f\u0438\u0441\u0438')[:60]}"
-                 + (f"\n    \u26a0 {r['last_error'][:120]}" if r['last_error'] and r['status'] in ('failed','partial') else "") for r in rows]
+        lines = []
+        for r in rows:
+            media_icon = "📷" if r["kind"] == "photo" else "🎥"
+            caption_text = (r["caption"] or "без подписи")[:60]
+            line = f"#{r['id']} {media_icon} {r['price']}⭐ — {r['status']} — {caption_text}"
+            if r["last_error"] and r["status"] in ("failed", "partial"):
+                line += f"\n    ⚠ {r['last_error'][:120]}"
+            lines.append(line)
         await call.message.answer("\u041f\u043e\u0441\u043b\u0435\u0434\u043d\u0438\u0435 15 \u043c\u0430\u0442\u0435\u0440\u0438\u0430\u043b\u043e\u0432:\n" + "\n".join(lines), reply_markup=main_kb())
     await call.answer()
 
@@ -481,7 +488,11 @@ async def stats(call: CallbackQuery):
     sent = db.execute("SELECT COUNT(*) n FROM queue WHERE status='sent'").fetchone()["n"]
     partial = db.execute("SELECT COUNT(*) n FROM queue WHERE status='partial'").fetchone()["n"]
     failed = db.execute("SELECT COUNT(*) n FROM queue WHERE status='failed'").fetchone()["n"]
-    await call.message.answer(f"\u041e\u0436\u0438\u0434\u0430\u044e\u0442: {pending}\n\u041e\u043f\u0443\u0431\u043b\u0438\u043a\u043e\u0432\u0430\u043d\u043e: {sent}\n\u0427\u0430\u0441\u0442\u0438\u0447\u043d\u043e: {partial}\n\u041e\u0448\u0438\u0431\u043a\u0438: {failed}\n\n\u0421\u0442\u0430\u0442\u0443\u0441 \u043f\u0443\u0431\u043b\u0438\u043a\u0430\u0442\u043e\u0440\u0430: {block_reason() or '\u0433\u043e\u0442\u043e\u0432, \u043c\u0430\u0442\u0435\u0440\u0438\u0430\u043b \u0443\u0439\u0434\u0451\u0442 \u0432 \u0442\u0435\u0447\u0435\u043d\u0438\u0435 \u043d\u0435\u0441\u043a\u043e\u043b\u044c\u043a\u0438\u0445 \u0441\u0435\u043a\u0443\u043d\u0434'}", reply_markup=main_kb())
+    publisher_status = block_reason() or "готов, материал уйдёт в течение нескольких секунд"
+    await call.message.answer(
+        f"Ожидают: {pending}\nОпубликовано: {sent}\nЧастично: {partial}\nОшибки: {failed}\n\nСтатус публикатора: {publisher_status}",
+        reply_markup=main_kb()
+    )
     await call.answer()
 
 def in_schedule():
