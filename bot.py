@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import json
 import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -77,6 +78,15 @@ db.execute("""CREATE TABLE IF NOT EXISTS queue (
 )""")
 if "last_error" not in {r["name"] for r in db.execute("PRAGMA table_info(queue)")}:
     db.execute("ALTER TABLE queue ADD COLUMN last_error TEXT")
+if "media_json" not in {r["name"] for r in db.execute("PRAGMA table_info(queue)")}:
+    db.execute("ALTER TABLE queue ADD COLUMN media_json TEXT")
+db.execute("""CREATE TABLE IF NOT EXISTS published_messages (
+    material_id INTEGER NOT NULL,
+    channel TEXT NOT NULL,
+    message_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(channel, message_id)
+)""")
 db.commit()
 
 def setting(key, default):
@@ -115,6 +125,7 @@ class AdminOnlyMiddleware(BaseMiddleware):
 
 class Flow(StatesGroup):
     media = State()
+    media_collect = State()
     price = State()
     caption = State()
     add_channel = State()
@@ -135,7 +146,8 @@ def main_kb():
         [("📤 Добавить материал (сразу)", "q_add"), ("📚 История материалов", "q_list")],
         [("📢 Каналы", "channels"), ("🔗 Ссылки", "set_links")],
         [("✍️ Текст по умолчанию", "set_caption"), ("⚙️ Параметры", "settings")],
-        [("📊 Статистика", "stats"), ("🔄 Обновить меню", "menu")]
+        [("📊 Статистика", "stats"), ("🔄 Обновить меню", "menu")],
+        [("🗑 Удалить все публикации", "delete_posts_confirm")]
     ])
 
 def back_kb():
@@ -159,21 +171,57 @@ async def menu(call: CallbackQuery, state: FSMContext):
 async def q_add(call: CallbackQuery, state: FSMContext):
     await state.clear()
     await state.set_state(Flow.media)
-    await call.message.answer("\u041e\u0442\u043f\u0440\u0430\u0432\u044c \u043e\u0434\u043d\u043e \u0444\u043e\u0442\u043e \u0438\u043b\u0438 \u0432\u0438\u0434\u0435\u043e. \u0414\u043b\u044f \u043a\u0430\u0436\u0434\u043e\u0433\u043e \u043c\u0430\u0442\u0435\u0440\u0438\u0430\u043b\u0430 \u043e\u0442\u0434\u0435\u043b\u044c\u043d\u043e \u0437\u0430\u0434\u0430\u0451\u0442\u0441\u044f \u0446\u0435\u043d\u0430.")
+    await call.message.answer(
+        "Отправь фото или первое видео. Если хочешь один пост с несколькими видео, "
+        "отправляй видео по одному, затем напиши /done. Максимум 10 видео в одном посте."
+    )
     await call.answer()
 
 async def receive_media(message: Message, state: FSMContext):
-    if not message.from_user or not admin(message.from_user.id): return
-    if message.photo:
-        kind, fid = "photo", message.photo[-1].file_id
-    elif message.video:
-        kind, fid = "video", message.video.file_id
-    else:
-        await message.answer("\u041e\u0442\u043f\u0440\u0430\u0432\u044c \u0444\u043e\u0442\u043e \u0438\u043b\u0438 \u0432\u0438\u0434\u0435\u043e.")
+    if not message.from_user or not admin(message.from_user.id):
         return
-    await state.update_data(kind=kind, file_id=fid)
+    if message.photo:
+        media_items = [{"kind": "photo", "file_id": message.photo[-1].file_id}]
+        await state.update_data(media_items=media_items)
+        await state.set_state(Flow.price)
+        await message.answer("Укажи цену этого материала в Telegram Stars (1–25000).")
+    elif message.video:
+        media_items = [{"kind": "video", "file_id": message.video.file_id}]
+        await state.update_data(media_items=media_items)
+        await state.set_state(Flow.media_collect)
+        await message.answer(
+            "Видео добавлено (1/10). Можешь отправить ещё видео по одному. "
+            "Когда закончишь, напиши /done."
+        )
+    else:
+        await message.answer("Отправь фото или видео.")
+
+async def receive_more_video(message: Message, state: FSMContext):
+    if not message.from_user or not admin(message.from_user.id):
+        return
+    if not message.video:
+        await message.answer("На этом шаге отправляй видео или напиши /done.")
+        return
+    data = await state.get_data()
+    media_items = data.get("media_items", [])
+    if len(media_items) >= 10:
+        await message.answer("В одном платном посте максимум 10 медиа. Напиши /done, чтобы продолжить.")
+        return
+    media_items.append({"kind": "video", "file_id": message.video.file_id})
+    await state.update_data(media_items=media_items)
+    await message.answer(f"Добавлено видео: {len(media_items)}/10. Отправь ещё или напиши /done.")
+
+async def finish_media(message: Message, state: FSMContext):
+    data = await state.get_data()
+    media_items = data.get("media_items", [])
+    if not media_items:
+        await message.answer("Сначала отправь хотя бы одно видео.")
+        return
     await state.set_state(Flow.price)
-    await message.answer("\u0423\u043a\u0430\u0436\u0438 \u0446\u0435\u043d\u0443 \u044d\u0442\u043e\u0433\u043e \u043c\u0430\u0442\u0435\u0440\u0438\u0430\u043b\u0430 \u0432 Telegram Stars (1\u201325000).")
+    await message.answer(
+        f"Готово: {len(media_items)} видео в одном посте. "
+        "Теперь укажи общую цену в Telegram Stars (1–25000)."
+    )
 
 async def receive_price(message: Message, state: FSMContext):
     if not message.from_user or not admin(message.from_user.id): return
@@ -187,6 +235,32 @@ async def receive_price(message: Message, state: FSMContext):
     await state.update_data(price=price)
     await state.set_state(Flow.caption)
     await message.answer("\u041e\u0442\u043f\u0440\u0430\u0432\u044c \u043f\u043e\u0434\u043f\u0438\u0441\u044c \u0434\u043b\u044f \u044d\u0442\u043e\u0433\u043e \u043c\u0430\u0442\u0435\u0440\u0438\u0430\u043b\u0430 \u0438\u043b\u0438 '-', \u0447\u0442\u043e\u0431\u044b \u0438\u0441\u043f\u043e\u043b\u044c\u0437\u043e\u0432\u0430\u0442\u044c \u0442\u0435\u043a\u0441\u0442 \u043f\u043e \u0443\u043c\u043e\u043b\u0447\u0430\u043d\u0438\u044e.")
+
+async def save_sent_message_ids(material_id: int, channel: str, sent_messages):
+    """Store every Telegram message ID returned for a published paid-media post."""
+    stamp = now().isoformat(timespec="seconds")
+    for sent_message in sent_messages or []:
+        db.execute(
+            "INSERT OR IGNORE INTO published_messages(material_id,channel,message_id,created_at) VALUES(?,?,?,?)",
+            (material_id, str(channel), sent_message.message_id, stamp)
+        )
+    db.commit()
+
+async def send_material_to_channel(bot: Bot, channel: str, media_items, price: int, caption: str, material_id: int):
+    media = []
+    for item in media_items:
+        if item["kind"] == "photo":
+            media.append(InputPaidMediaPhoto(media=item["file_id"]))
+        else:
+            media.append(InputPaidMediaVideo(media=item["file_id"]))
+    sent_messages = await bot.send_paid_media(
+        chat_id=channel,
+        star_count=price,
+        media=media,
+        caption=caption or None,
+        protect_content=setting("protect_content", "1") == "1"
+    )
+    await save_sent_message_ids(material_id, channel, sent_messages)
 
 async def receive_caption(message: Message, state: FSMContext, bot: Bot):
     if not message.from_user or not admin(message.from_user.id):
@@ -202,6 +276,11 @@ async def receive_caption(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
     if not caption:
         caption = setting("default_caption", "")
+    media_items = data.get("media_items") or []
+    if not media_items:
+        await message.answer("Не нашёл медиа. Начни добавление материала заново.")
+        await state.clear()
+        return
 
     target_channels = channels()
     if not target_channels:
@@ -212,16 +291,16 @@ async def receive_caption(message: Message, state: FSMContext, bot: Bot):
     extra = setting("links", "").strip()
     full_caption = caption
     if extra:
-        full_caption = (full_caption + "\\n" if full_caption else "") + extra
+        full_caption = (full_caption + "\n" if full_caption else "") + extra
     if len(full_caption) > 1024:
         await message.answer("Итоговая подпись вместе со ссылками превышает лимит Telegram — 1024 символа. Сократи текст или ссылки.")
         return
 
-    # Сохраняем запись для статистики, но публикуем сразу, без ожидания очереди.
+    first_kind = media_items[0]["kind"] if len(media_items) == 1 else "video_group"
     cur = db.execute(
-        "INSERT INTO queue(kind,file_id,price,caption,status,created_at) VALUES(?,?,?,?,?,?)",
-        (data["kind"], data["file_id"], data["price"], caption, "sending",
-         now().isoformat(timespec="seconds"))
+        "INSERT INTO queue(kind,file_id,price,caption,status,created_at,media_json) VALUES(?,?,?,?,?,?,?)",
+        (first_kind, media_items[0]["file_id"], data["price"], caption, "sending",
+         now().isoformat(timespec="seconds"), json.dumps(media_items, ensure_ascii=False))
     )
     material_id = cur.lastrowid
     db.commit()
@@ -229,18 +308,7 @@ async def receive_caption(message: Message, state: FSMContext, bot: Bot):
     ok, errors = [], []
     for ch in target_channels:
         try:
-            media = (
-                [InputPaidMediaPhoto(media=data["file_id"])]
-                if data["kind"] == "photo"
-                else [InputPaidMediaVideo(media=data["file_id"])]
-            )
-            await bot.send_paid_media(
-                chat_id=ch,
-                star_count=data["price"],
-                media=media,
-                caption=full_caption or None,
-                protect_content=setting("protect_content", "1") == "1"
-            )
+            await send_material_to_channel(bot, ch, media_items, data["price"], full_caption, material_id)
             ok.append(ch)
         except Exception as exc:
             log.error("Ошибка публикации в канале %s (%s)", ch, type(exc).__name__)
@@ -257,11 +325,11 @@ async def receive_caption(message: Message, state: FSMContext, bot: Bot):
     await state.clear()
 
     result = (
-        f"Публикация завершена.\\nУспешно: {len(ok)} из {len(target_channels)}\\n"
-        f"Ошибок: {len(errors)}"
+        f"Публикация завершена.\nМедиа в посте: {len(media_items)}\n"
+        f"Успешно: {len(ok)} из {len(target_channels)}\nОшибок: {len(errors)}"
     )
     if errors:
-        result += "\\n\\nОшибки:\\n" + "\\n".join(errors[:10])
+        result += "\n\nОшибки:\n" + "\n".join(errors[:10])
     await message.answer(result, reply_markup=main_kb())
 
 async def channel_menu(call: CallbackQuery):
@@ -271,6 +339,76 @@ async def channel_menu(call: CallbackQuery):
         [("\u2795 \u0414\u043e\u0431\u0430\u0432\u0438\u0442\u044c", "channel_add"), ("\u2796 \u0423\u0434\u0430\u043b\u0438\u0442\u044c", "channel_remove")],
         [("\u2b05\ufe0f \u0412 \u043c\u0435\u043d\u044e", "menu")]
     ]))
+    await call.answer()
+
+async def channels_clear_confirm(call: CallbackQuery):
+    count = len(channels())
+    if not count:
+        await call.message.answer("Список каналов уже пуст.", reply_markup=main_kb())
+    else:
+        await call.message.answer(
+            f"Удалить из настроек все {count} каналов? Сами каналы в Telegram не удалятся.",
+            reply_markup=kb([[ ("Да, удалить все каналы", "channels_clear_yes") ], [("Отмена", "channels_clear_no")]])
+        )
+    await call.answer()
+
+async def channels_clear_yes(call: CallbackQuery):
+    count = db.execute("SELECT COUNT(*) FROM channels").fetchone()[0]
+    db.execute("DELETE FROM channels")
+    db.commit()
+    await call.message.answer(f"Готово. Из бота удалено каналов: {count}. Сами каналы в Telegram не затронуты.", reply_markup=main_kb())
+    await call.answer()
+
+async def channels_clear_no(call: CallbackQuery):
+    await call.message.answer("Отменено. Каналы оставлены.", reply_markup=main_kb())
+    await call.answer()
+
+async def delete_posts_confirm(call: CallbackQuery):
+    count = db.execute("SELECT COUNT(*) FROM published_messages").fetchone()[0]
+    if not count:
+        await call.message.answer(
+            "Пока нет сохранённых ID публикаций для удаления. Новые публикации будут учитываться автоматически.",
+            reply_markup=main_kb()
+        )
+    else:
+        await call.message.answer(
+            f"Найдено сообщений для удаления: {count}. Удалить публикации бота во всех каналах? "
+            "Это действие нельзя отменить. Старые публикации, сделанные до установки этой версии, здесь не учитываются.",
+            reply_markup=kb([[ ("Да, удалить все публикации", "delete_posts_yes") ], [("Отмена", "delete_posts_no")]])
+        )
+    await call.answer()
+
+async def delete_posts_yes(call: CallbackQuery, bot: Bot):
+    rows = db.execute(
+        "SELECT channel,message_id FROM published_messages ORDER BY channel,message_id"
+    ).fetchall()
+    deleted = 0
+    failed = 0
+    failed_channels = set()
+    for row in rows:
+        try:
+            await bot.delete_message(chat_id=row["channel"], message_id=row["message_id"])
+            db.execute(
+                "DELETE FROM published_messages WHERE channel=? AND message_id=?",
+                (row["channel"], row["message_id"])
+            )
+            deleted += 1
+        except Exception as exc:
+            failed += 1
+            failed_channels.add(row["channel"])
+            log.warning("Не удалось удалить сообщение %s в %s (%s)", row["message_id"], row["channel"], type(exc).__name__)
+        if (deleted + failed) % 20 == 0:
+            db.commit()
+        await asyncio.sleep(0.05)
+    db.commit()
+    summary = f"Удалено сообщений: {deleted}. Не удалось удалить: {failed}."
+    if failed_channels:
+        summary += "\nПроверь, что бот — администратор с правом удаления сообщений в этих каналах. Также Telegram ограничивает удаление некоторых старых сообщений."
+    await call.message.answer(summary, reply_markup=main_kb())
+    await call.answer()
+
+async def delete_posts_no(call: CallbackQuery):
+    await call.message.answer("Удаление отменено.", reply_markup=main_kb())
     await call.answer()
 
 async def channel_add(call: CallbackQuery, state: FSMContext):
@@ -543,15 +681,12 @@ async def publisher(bot: Bot):
             ok, errors = [], []
             for ch in channels():
                 try:
-                    media = [InputPaidMediaPhoto(media=row["file_id"])] if row["kind"]=="photo" else [InputPaidMediaVideo(media=row["file_id"])]
+                    saved_media = json.loads(row["media_json"]) if row["media_json"] else [{"kind": row["kind"], "file_id": row["file_id"]}]
                     caption = row["caption"]
-                    extra = setting("links","").strip()
+                    extra = setting("links", "").strip()
                     if extra:
                         caption = (caption + "\n" if caption else "") + extra
-                    await bot.send_paid_media(
-                        chat_id=ch, star_count=row["price"], media=media,
-                        caption=caption or None, protect_content=setting("protect_content","1")=="1"
-                    )
+                    await send_material_to_channel(bot, ch, saved_media, row["price"], caption, row["id"])
                     ok.append(ch)
                 except Exception as exc:
                     log.error("Ошибка публикации в канале %s (%s)", ch, type(exc).__name__)
@@ -582,6 +717,12 @@ async def main():
     dp.callback_query.register(q_add, F.data=="q_add")
     dp.callback_query.register(queue_list, F.data=="q_list")
     dp.callback_query.register(channel_menu, F.data=="channels")
+    dp.callback_query.register(channels_clear_confirm, F.data=="channels_clear_confirm")
+    dp.callback_query.register(channels_clear_yes, F.data=="channels_clear_yes")
+    dp.callback_query.register(channels_clear_no, F.data=="channels_clear_no")
+    dp.callback_query.register(delete_posts_confirm, F.data=="delete_posts_confirm")
+    dp.callback_query.register(delete_posts_yes, F.data=="delete_posts_yes")
+    dp.callback_query.register(delete_posts_no, F.data=="delete_posts_no")
     dp.callback_query.register(channel_add, F.data=="channel_add")
     dp.callback_query.register(channel_remove, F.data=="channel_remove")
     dp.callback_query.register(remove_channel_callback, F.data.startswith("rmch:"))
@@ -599,6 +740,8 @@ async def main():
     dp.callback_query.register(publish_now, F.data=="publish_now")
     dp.callback_query.register(retry_failed, F.data=="retry_failed")
     dp.message.register(receive_media, Flow.media)
+    dp.message.register(finish_media, Command("done"), Flow.media_collect)
+    dp.message.register(receive_more_video, Flow.media_collect)
     dp.message.register(receive_price, Flow.price)
     dp.message.register(receive_caption, Flow.caption)
     dp.message.register(receive_channel, Flow.add_channel)
